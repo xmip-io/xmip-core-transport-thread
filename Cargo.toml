@@ -3,7 +3,7 @@ name = "xmip-core-transport-thread"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-transport-thread"
+repository = "https://github.com/xmip-io/xmip-core-transport-thread"
 description = "Thread transport: IPv6 and UDP over IEEE 802.15.4 with 6LoWPAN — a Stream is one UDP datagram, whole in a frame or in FRAG1 and FRAGN fragments reassembled by datagram tag; an 802.15.4 interface of Linux's kernel, or a loopback radio in process. A xmip-core-transport technology."
 publish.workspace = true
 
