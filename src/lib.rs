@@ -383,14 +383,14 @@ impl Loopback for ThreadTransport {
 mod tests {
     use super::*;
     use transport::payload::{edge_payloads, patterned};
-    use xcore::settings::{Applies, Given};
+    use xcore::settings::{Applies, Given, given};
 
     #[test]
     fn thread_declares_its_settings_and_reads_through_them() {
-        assert_eq!(ThreadTransport::SETTINGS.problems(), Vec::<String>::new());
+        ThreadTransport::SETTINGS.assert_sound();
         let given = [
             ("rloc16".to_string(), Given::Integer(0x1a2b)),
-            ("timeout".to_string(), Given::Text("250ms".to_string())),
+            given("timeout", "250ms"),
         ];
         let built = ThreadTransport::open("loopback", Applies::Receive, &given).expect("built");
         assert_eq!(built.rloc16, 0x1a2b);
