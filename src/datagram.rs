@@ -54,43 +54,12 @@ impl Datagram {
     /// # Errors
     /// More payload than [`MAX_UDP_PAYLOAD`].
     pub fn encode(&self) -> Result<Vec<u8>> {
-        ceiling::within(
-            self.payload.len(),
-            MAX_UDP_PAYLOAD,
-            "one 6LoWPAN datagram carries",
-        )?;
-        let [length_high, length_low] = UDP_HEADER
-            .checked_add(self.payload.len())
-            .and_then(|length| u16::try_from(length).ok())
-            .ok_or_else(|| protocol_error("a UDP length over sixteen bits"))?
-            .to_be_bytes();
-        let [source_high, source_low] = self.source_port.to_be_bytes();
-        let [destination_high, destination_low] = self.destination_port.to_be_bytes();
-        let mut udp = [
-            source_high,
-            source_low,
-            destination_high,
-            destination_low,
-            length_high,
-            length_low,
-            0,
-            0,
-        ];
-        // A computed zero travels as all ones: zero on the wire means none.
-        let check = match checksum(&self.source, &self.destination, udp, &self.payload) {
-            0 => 0xffff,
-            check => check,
-        };
-        [udp[6], udp[7]] = check.to_be_bytes();
-        let ip = [0x60, 0, 0, 0, length_high, length_low, NEXT_HEADER_UDP, 64];
-        Ok([
-            &ip[..],
-            &self.source.octets(),
-            &self.destination.octets(),
-            &udp,
+        encoded(
+            &self.source,
+            &self.destination,
+            [self.source_port, self.destination_port],
             &self.payload,
-        ]
-        .concat())
+        )
     }
 
     /// The datagram `bytes` carry, checksum checked.
@@ -141,6 +110,58 @@ impl Datagram {
     }
 }
 
+/// A datagram from `source` to `destination` between `ports`, the source's
+/// first, carrying `payload`: what [`Datagram::encode`] writes, of a payload
+/// borrowed where it is sent rather than held by a [`Datagram`].
+///
+/// # Errors
+/// More payload than [`MAX_UDP_PAYLOAD`].
+pub fn encoded(
+    source: &Ipv6Addr,
+    destination: &Ipv6Addr,
+    ports: [u16; 2],
+    payload: &[u8],
+) -> Result<Vec<u8>> {
+    ceiling::within(
+        payload.len(),
+        MAX_UDP_PAYLOAD,
+        "one 6LoWPAN datagram carries",
+    )?;
+    let [length_high, length_low] = UDP_HEADER
+        .checked_add(payload.len())
+        .and_then(|length| u16::try_from(length).ok())
+        .ok_or_else(|| protocol_error("a UDP length over sixteen bits"))?
+        .to_be_bytes();
+    let [source_port, destination_port] = ports;
+    let [source_high, source_low] = source_port.to_be_bytes();
+    let [destination_high, destination_low] = destination_port.to_be_bytes();
+    let mut udp = [
+        source_high,
+        source_low,
+        destination_high,
+        destination_low,
+        length_high,
+        length_low,
+        0,
+        0,
+    ];
+    // A computed zero travels as all ones: zero on the wire means none.
+    let check = match checksum(source, destination, udp, payload) {
+        0 => 0xffff,
+        check => check,
+    };
+    [udp[6], udp[7]] = check.to_be_bytes();
+    let ip = [0x60, 0, 0, 0, length_high, length_low, NEXT_HEADER_UDP, 64];
+    Ok([
+        &ip[..],
+        &source.octets(),
+        &destination.octets(),
+        &udp,
+        payload,
+    ]
+    .concat())
+}
+
 /// The Internet checksum of a UDP `header` and its `payload` under the IPv6
 /// pseudo-header: the ones' complement of the ones' complement sum. The
 /// pseudo-header's length is the UDP header's own, as RFC 8200 section 8.1
@@ -173,25 +194,26 @@ pub fn checksum(
     !sum
 }
 
-/// `datagram` as the 6LoWPAN payloads that carry it under `tag`: whole
-/// where it fits, else a FRAG1 and the FRAGNs after it.
+/// `datagram` as the 6LoWPAN payloads that carry it under `tag`, each a view
+/// of its bytes: whole where it fits, else a FRAG1 and the FRAGNs after it.
 ///
 /// # Errors
 /// A datagram over [`MAX_DATAGRAM`].
-pub fn fragments(datagram: &[u8], tag: u16) -> Result<Vec<Lowpan>> {
+pub fn fragments(datagram: &[u8], tag: u16) -> Result<Vec<Lowpan<'_>>> {
     let size = u16::try_from(datagram.len())
         .ok()
         .filter(|&size| usize::from(size) <= MAX_DATAGRAM)
         .ok_or_else(|| protocol_error("a datagram over what eleven bits size"))?;
     let (first, rest) = match datagram.split_at_checked(FRAG1_BYTES) {
         Some(split) if datagram.len() >= MAX_PAYLOAD => split,
-        _ => return Ok(vec![Lowpan::Ipv6(datagram.to_vec())]),
+        _ => return Ok(vec![Lowpan::Ipv6(datagram)]),
     };
-    let mut out = vec![Lowpan::Frag1 {
+    let mut out = Vec::with_capacity(rest.len().div_ceil(FRAGN_BYTES).saturating_add(1));
+    out.push(Lowpan::Frag1 {
         size,
         tag,
-        bytes: first.to_vec(),
-    }];
+        bytes: first,
+    });
     let mut at = FRAG1_BYTES;
     for bytes in rest.chunks(FRAGN_BYTES) {
         // In eight-byte units: 2047 bytes are at most 255 of them.
@@ -201,7 +223,7 @@ pub fn fragments(datagram: &[u8], tag: u16) -> Result<Vec<Lowpan>> {
             size,
             tag,
             offset,
-            bytes: bytes.to_vec(),
+            bytes,
         });
         at = at
             .checked_add(FRAGN_BYTES)
@@ -224,16 +246,16 @@ impl Reassembly {
     /// # Errors
     /// A later fragment before a first, a fragment under another tag, a
     /// fragment past the size, or more bytes than the size.
-    pub fn take(&mut self, lowpan: Lowpan) -> Result<Option<Vec<u8>>> {
+    pub fn take(&mut self, lowpan: Lowpan<'_>) -> Result<Option<Vec<u8>>> {
         match lowpan {
-            Lowpan::Ipv6(bytes) => Ok(Some(bytes)),
+            Lowpan::Ipv6(bytes) => Ok(Some(bytes.to_vec())),
             Lowpan::Frag1 { size, tag, bytes } => {
                 *self = Self {
                     tag: Some(tag),
                     bytes: vec![0; usize::from(size)],
                     filled: 0,
                 };
-                self.place(0, &bytes)
+                self.place(0, bytes)
             }
             Lowpan::FragN {
                 tag, offset, bytes, ..
@@ -243,7 +265,7 @@ impl Reassembly {
                         "a fragment of a datagram that did not start",
                     ));
                 }
-                self.place(usize::from(offset) * 8, &bytes)
+                self.place(usize::from(offset) * 8, bytes)
             }
         }
     }
@@ -327,7 +349,7 @@ mod tests {
         }
         assert_eq!(whole, Some(bytes));
         let short = super::fragments(&[6; 100], 1).expect("whole");
-        assert_eq!(short, vec![Lowpan::Ipv6(vec![6; 100])]);
+        assert_eq!(short, vec![Lowpan::Ipv6(&[6; 100])]);
         assert_matches!(super::fragments(&[0; MAX_DATAGRAM + 1], 1), Err(_));
     }
 
@@ -338,13 +360,13 @@ mod tests {
             size: 200,
             tag: 1,
             offset: 13,
-            bytes: vec![0; 8],
+            bytes: &[0; 8],
         };
-        assert_matches!(reassembly.take(stray.clone()), Err(_), "no first");
+        assert_matches!(reassembly.take(stray), Err(_), "no first");
         let first = Lowpan::Frag1 {
             size: 200,
             tag: 2,
-            bytes: vec![0; 104],
+            bytes: &[0; 104],
         };
         assert_matches!(reassembly.take(first), Ok(None), "first");
         assert_matches!(reassembly.take(stray), Err(_), "another tag");
@@ -352,14 +374,14 @@ mod tests {
             size: 200,
             tag: 2,
             offset: 25,
-            bytes: vec![0; 8],
+            bytes: &[0; 8],
         };
         assert_matches!(reassembly.take(beyond), Err(_), "past the size");
         let last = Lowpan::FragN {
             size: 200,
             tag: 2,
             offset: 13,
-            bytes: vec![1; 96],
+            bytes: &[1; 96],
         };
         let whole = reassembly.take(last).expect("last").expect("complete");
         assert_eq!(whole.len(), 200);

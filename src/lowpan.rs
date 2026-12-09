@@ -15,23 +15,29 @@ const DISPATCH_FRAG1: u8 = 0xc0;
 const DISPATCH_FRAGN: u8 = 0xe0;
 const DISPATCH_MASK: u8 = 0xf8;
 
-/// What a frame's payload says in 6LoWPAN terms.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Lowpan {
+/// What a frame's payload says in 6LoWPAN terms: a view of the bytes it
+/// carries, which a fragment being sent borrows from its datagram and one
+/// read borrows from its frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lowpan<'a> {
     /// A whole IPv6 datagram, uncompressed.
-    Ipv6(Vec<u8>),
+    Ipv6(&'a [u8]),
     /// The first fragment of a datagram of `size` bytes, under `tag`.
-    Frag1 { size: u16, tag: u16, bytes: Vec<u8> },
+    Frag1 {
+        size: u16,
+        tag: u16,
+        bytes: &'a [u8],
+    },
     /// A later fragment, `offset` eight-byte units into the datagram.
     FragN {
         size: u16,
         tag: u16,
         offset: u8,
-        bytes: Vec<u8>,
+        bytes: &'a [u8],
     },
 }
 
-impl Lowpan {
+impl<'a> Lowpan<'a> {
     /// The headers and bytes as the frame's payload.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
@@ -69,11 +75,11 @@ impl Lowpan {
     ///
     /// # Errors
     /// A dispatch this crate does not carry, or a header cut off.
-    pub fn decode(payload: &[u8]) -> Result<Self> {
+    pub fn decode(payload: &'a [u8]) -> Result<Self> {
         let cut = || protocol_error("a 6LoWPAN header cut off");
         let (&first, after) = payload.split_first().ok_or_else(cut)?;
         if first == DISPATCH_IPV6 {
-            return Ok(Self::Ipv6(after.to_vec()));
+            return Ok(Self::Ipv6(after));
         }
         // The dispatch shares its byte with the size's top three bits.
         let (&[size_low, tag_high, tag_low], after) =
@@ -82,11 +88,7 @@ impl Lowpan {
         let tag = u16::from_be_bytes([tag_high, tag_low]);
         match first & DISPATCH_MASK {
             DISPATCH_FRAG1 => match after.split_first() {
-                Some((&DISPATCH_IPV6, bytes)) => Ok(Self::Frag1 {
-                    size,
-                    tag,
-                    bytes: bytes.to_vec(),
-                }),
+                Some((&DISPATCH_IPV6, bytes)) => Ok(Self::Frag1 { size, tag, bytes }),
                 _ => Err(protocol_error("a first fragment without its IPv6 dispatch")),
             },
             DISPATCH_FRAGN => {
@@ -95,7 +97,7 @@ impl Lowpan {
                     size,
                     tag,
                     offset,
-                    bytes: bytes.to_vec(),
+                    bytes,
                 })
             }
             other => Err(protocol_error(format!(
@@ -113,13 +115,13 @@ mod tests {
 
     #[test]
     fn the_three_lowpan_headers_read_back_as_written() {
-        let whole = Lowpan::Ipv6(vec![6, 0, 0, 0]);
+        let whole = Lowpan::Ipv6(&[6, 0, 0, 0]);
         assert_eq!(whole.encode(), [0x41, 6, 0, 0, 0]);
         assert_eq!(Lowpan::decode(&whole.encode()).expect("decode"), whole);
         let first = Lowpan::Frag1 {
             size: 1000,
             tag: 0x1234,
-            bytes: vec![6, 0],
+            bytes: &[6, 0],
         };
         assert_eq!(first.encode(), [0xc3, 0xe8, 0x12, 0x34, 0x41, 6, 0]);
         assert_eq!(Lowpan::decode(&first.encode()).expect("decode"), first);
@@ -127,7 +129,7 @@ mod tests {
             size: 1000,
             tag: 0x1234,
             offset: 13,
-            bytes: vec![9],
+            bytes: &[9],
         };
         assert_eq!(later.encode(), [0xe3, 0xe8, 0x12, 0x34, 13, 9]);
         assert_eq!(Lowpan::decode(&later.encode()).expect("decode"), later);

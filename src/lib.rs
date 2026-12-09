@@ -174,15 +174,9 @@ impl ThreadTransport {
     /// # Errors
     /// More than one datagram carries, or a radio that refused a frame.
     fn send_datagram(&self, to: SocketAddrV6, bytes: &[u8]) -> Result<()> {
-        let datagram = Datagram {
-            source: self.address(),
-            destination: *to.ip(),
-            source_port: self.port,
-            destination_port: to.port(),
-            payload: bytes.to_vec(),
-        };
+        let datagram = datagram::encoded(&self.address(), to.ip(), [self.port, to.port()], bytes)?;
         let hop = Self::rloc16_of(to.ip()).unwrap_or(0x0000);
-        for lowpan in datagram::fragments(&datagram.encode()?, self.next_tag())? {
+        for lowpan in datagram::fragments(&datagram, self.next_tag())? {
             self.radio.transmit(hop, &lowpan.encode())?;
         }
         Ok(())
@@ -344,7 +338,7 @@ impl Loopback for ThreadTransport {
     }
 
     fn send_to(&self, address: &str, payload: &[u8]) -> Result<()> {
-        self.clone().send(address, payload)
+        self.send(address, payload)
     }
 
     /// In order on one thread: the leader lives in the radio and reassembles
