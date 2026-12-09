@@ -22,8 +22,6 @@ const UDP_HEADER: usize = 8;
 /// What a whole datagram carries: the size field is eleven bits and the two
 /// headers take forty-eight.
 pub const MAX_UDP_PAYLOAD: usize = MAX_DATAGRAM - IPV6_HEADER - UDP_HEADER;
-/// The IPv6 dispatch byte, then the datagram: what fits one frame whole.
-pub const MAX_UNFRAGMENTED: usize = MAX_PAYLOAD - 1 - IPV6_HEADER - UDP_HEADER;
 /// What a first fragment carries: the frame less four of FRAG1 header and
 /// the dispatch, rounded down to eight-byte units so the offsets that follow
 /// are whole.
