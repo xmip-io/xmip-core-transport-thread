@@ -36,18 +36,16 @@ impl Lowpan {
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         match self {
-            Self::Ipv6(bytes) => {
-                let mut out = vec![DISPATCH_IPV6];
-                out.extend_from_slice(bytes);
-                out
-            }
+            Self::Ipv6(bytes) => [&[DISPATCH_IPV6][..], bytes].concat(),
             Self::Frag1 { size, tag, bytes } => {
                 let head = u16::from(DISPATCH_FRAG1) << 8 | (size & 0x07ff);
-                let mut payload = head.to_be_bytes().to_vec();
-                payload.extend_from_slice(&tag.to_be_bytes());
-                payload.push(DISPATCH_IPV6);
-                payload.extend_from_slice(bytes);
-                payload
+                [
+                    &head.to_be_bytes()[..],
+                    &tag.to_be_bytes(),
+                    &[DISPATCH_IPV6],
+                    bytes,
+                ]
+                .concat()
             }
             Self::FragN {
                 size,
@@ -56,11 +54,13 @@ impl Lowpan {
                 bytes,
             } => {
                 let head = u16::from(DISPATCH_FRAGN) << 8 | (size & 0x07ff);
-                let mut payload = head.to_be_bytes().to_vec();
-                payload.extend_from_slice(&tag.to_be_bytes());
-                payload.push(*offset);
-                payload.extend_from_slice(bytes);
-                payload
+                [
+                    &head.to_be_bytes()[..],
+                    &tag.to_be_bytes(),
+                    &[*offset],
+                    bytes,
+                ]
+                .concat()
             }
         }
     }
@@ -71,30 +71,33 @@ impl Lowpan {
     /// A dispatch this crate does not carry, or a header cut off.
     pub fn decode(payload: &[u8]) -> Result<Self> {
         let cut = || protocol_error("a 6LoWPAN header cut off");
-        let first = *payload.first().ok_or_else(cut)?;
+        let (&first, after) = payload.split_first().ok_or_else(cut)?;
         if first == DISPATCH_IPV6 {
-            return Ok(Self::Ipv6(payload[1..].to_vec()));
+            return Ok(Self::Ipv6(after.to_vec()));
         }
-        let head = payload.get(..4).ok_or_else(cut)?;
-        let size = u16::from_be_bytes([head[0] & 0x07, head[1]]);
-        let tag = u16::from_be_bytes([head[2], head[3]]);
+        // The dispatch shares its byte with the size's top three bits.
+        let (&[size_low, tag_high, tag_low], after) =
+            after.split_first_chunk::<3>().ok_or_else(cut)?;
+        let size = u16::from_be_bytes([first & 0x07, size_low]);
+        let tag = u16::from_be_bytes([tag_high, tag_low]);
         match first & DISPATCH_MASK {
-            DISPATCH_FRAG1 => {
-                if payload.get(4) != Some(&DISPATCH_IPV6) {
-                    return Err(protocol_error("a first fragment without its IPv6 dispatch"));
-                }
-                Ok(Self::Frag1 {
+            DISPATCH_FRAG1 => match after.split_first() {
+                Some((&DISPATCH_IPV6, bytes)) => Ok(Self::Frag1 {
                     size,
                     tag,
-                    bytes: payload[5..].to_vec(),
+                    bytes: bytes.to_vec(),
+                }),
+                _ => Err(protocol_error("a first fragment without its IPv6 dispatch")),
+            },
+            DISPATCH_FRAGN => {
+                let (&offset, bytes) = after.split_first().ok_or_else(cut)?;
+                Ok(Self::FragN {
+                    size,
+                    tag,
+                    offset,
+                    bytes: bytes.to_vec(),
                 })
             }
-            DISPATCH_FRAGN => Ok(Self::FragN {
-                size,
-                tag,
-                offset: *payload.get(4).ok_or_else(cut)?,
-                bytes: payload[5..].to_vec(),
-            }),
             other => Err(protocol_error(format!(
                 "a dispatch this crate does not carry: {other:#04x}"
             ))),
@@ -104,6 +107,8 @@ impl Lowpan {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
@@ -126,14 +131,16 @@ mod tests {
         };
         assert_eq!(later.encode(), [0xe3, 0xe8, 0x12, 0x34, 13, 9]);
         assert_eq!(Lowpan::decode(&later.encode()).expect("decode"), later);
-        assert!(Lowpan::decode(&[]).is_err(), "empty");
-        assert!(Lowpan::decode(&[0xc3, 0xe8]).is_err(), "cut off");
-        assert!(
-            Lowpan::decode(&[0xc3, 0xe8, 0x12, 0x34, 0x00]).is_err(),
+        assert_matches!(Lowpan::decode(&[]), Err(_), "empty");
+        assert_matches!(Lowpan::decode(&[0xc3, 0xe8]), Err(_), "cut off");
+        assert_matches!(
+            Lowpan::decode(&[0xc3, 0xe8, 0x12, 0x34, 0x00]),
+            Err(_),
             "no IPv6"
         );
-        assert!(
-            Lowpan::decode(&[0x60, 0, 0, 0]).is_err(),
+        assert_matches!(
+            Lowpan::decode(&[0x60, 0, 0, 0]),
+            Err(_),
             "IPHC is not carried"
         );
     }

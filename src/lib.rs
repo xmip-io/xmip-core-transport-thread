@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+// It reads bytes a Party sent: 6LoWPAN headers and IPv6 datagrams.
+#![warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 
 //! Streams that arrive over Thread. One UDP datagram is one Stream: whole
 //! in one 802.15.4 frame where it fits, else in 6LoWPAN fragments put back
@@ -36,15 +38,16 @@ pub mod datagram;
 #[cfg(feature = "declaration")]
 pub mod declaration;
 #[cfg(feature = "default")]
+mod loopback;
+#[cfg(feature = "default")]
 pub mod lowpan;
 
 #[cfg(feature = "default")]
 use std::{
-    collections::VecDeque,
     fmt,
     net::{Ipv6Addr, SocketAddrV6},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicU16, Ordering},
     },
     time::Duration,
@@ -55,9 +58,11 @@ pub use datagram::{Datagram, MAX_UDP_PAYLOAD, Reassembly};
 #[cfg(feature = "default")]
 use declaration::TIMEOUT;
 #[cfg(feature = "default")]
+pub use loopback::LoopbackRadio;
+#[cfg(feature = "default")]
 pub use lowpan::Lowpan;
 #[cfg(feature = "default")]
-use net::{Target, ieee802154::Heard};
+use net::Target;
 #[cfg(feature = "default")]
 use transport::error::{Result, TransportError, protocol_error};
 #[cfg(feature = "default")]
@@ -70,65 +75,13 @@ use transport::{
     held::Held,
 };
 #[cfg(feature = "default")]
-use xcore::{
-    lock::Locked,
-    settings::{Read, Settings},
-};
+use xcore::settings::{Read, Settings};
 
 /// Why a datagram over Thread cannot be acknowledged after the receive
 /// cycle.
 #[cfg(feature = "default")]
 pub const AT_MOST_ONCE: &str = "a UDP datagram over Thread has no reply: the sender's last \
                                 fragment left with nobody waiting on an answer";
-
-/// The receiving node in-process: what the sender transmits, the node puts
-/// back together, and the datagram is held until taken.
-#[cfg(feature = "default")]
-#[derive(Debug, Default)]
-pub struct LoopbackRadio {
-    reassembly: Mutex<Reassembly>,
-    arrived: Mutex<VecDeque<Datagram>>,
-}
-
-#[cfg(feature = "default")]
-impl LoopbackRadio {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// The next datagram the node took whole.
-    #[must_use]
-    pub fn take(&self) -> Option<Datagram> {
-        self.arrived.locked().pop_front()
-    }
-}
-
-#[cfg(feature = "default")]
-impl Radio for LoopbackRadio {
-    fn name(&self) -> &'static str {
-        "loopback"
-    }
-
-    /// The node takes every frame, whatever short address it names: it is
-    /// the one node on its air.
-    fn transmit(&self, _destination: u16, payload: &[u8]) -> Result<()> {
-        let whole = self.reassembly.locked().take(Lowpan::decode(payload)?)?;
-        if let Some(bytes) = whole {
-            self.arrived.locked().push_back(Datagram::decode(&bytes)?);
-        }
-        Ok(())
-    }
-
-    fn receive(&self, _timeout: Duration) -> Result<Option<Heard>> {
-        // A node on this radio only sends; nothing comes back down.
-        Ok(None)
-    }
-
-    fn waiting(&self) -> Waiting {
-        Waiting::Polled("a read of the loopback radio returns at once")
-    }
-}
 
 /// One node on one radio: its short address, the port it listens on, and
 /// where it sends.
@@ -195,14 +148,16 @@ impl ThreadTransport {
     /// mesh, where the leader forwards for the border router.
     #[must_use]
     fn rloc16_of(address: &Ipv6Addr) -> Option<u16> {
-        let segments = address.segments();
-        (segments[..7] == [0xfd00, 0, 0, 0, 0, 0x00ff, 0xfe00]).then_some(segments[7])
+        match address.segments() {
+            [0xfd00, 0, 0, 0, 0, 0x00ff, 0xfe00, rloc16] => Some(rloc16),
+            _ => None,
+        }
     }
 
     /// Where a target's or an address's path sends: `[address]:port`.
     fn destination_of(path: &str) -> Result<SocketAddrV6> {
         path.parse()
-            .map_err(|_| protocol_error(format!("{path:?} is not [address]:port")))
+            .map_err(|e| protocol_error(format!("{path:?} is not [address]:port: {e}")))
     }
 
     /// The next datagram tag, wrapping past the last.
@@ -256,7 +211,7 @@ impl ThreadTransport {
                         datagram.payload,
                         Acknowledgement::at_most_once(AT_MOST_ONCE),
                     )
-                    .from_peer(peer.into()),
+                    .observing_peer(peer.into()),
                 ));
             }
             heard = self
@@ -320,7 +275,7 @@ impl Configured for ThreadTransport {
 
     fn configured(address: &str, settings: &Read) -> Result<Self> {
         let rloc16 = u16::try_from(settings.integer("rloc16"))
-            .map_err(|_| protocol_error("a short address over 0xfffe"))?;
+            .map_err(|e| protocol_error(format!("a short address over 0xfffe: {e}")))?;
         let named = Target::bare(address);
         let radio: Arc<dyn Radio> = match named.authority() {
             "loopback" => Arc::new(LoopbackRadio::new()),
@@ -380,7 +335,7 @@ impl Loopback for ThreadTransport {
                     .ok_or_else(|| protocol_error("no datagram came together"))?;
                 let origin = transport.origin(&datagram.source, datagram.source_port);
                 let peer = SocketAddrV6::new(datagram.source, datagram.source_port, 0, 0);
-                Ok(Taken::new(origin, datagram.payload).from_peer(peer.into()))
+                Ok(Taken::new(origin, datagram.payload).observing_peer(peer.into()))
             },
         )))
     }
@@ -399,8 +354,14 @@ impl Loopback for ThreadTransport {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
     use super::*;
+    use net::ieee802154::Heard;
     use transport::payload::{edge_payloads, patterned};
+    use xcore::lock::Locked;
     use xcore::settings::{Applies, Given};
 
     #[test]
@@ -426,7 +387,10 @@ mod tests {
         assert!(refused.message.contains("rloc16"), "{}", refused.message);
         // No interface of the name, no 802.15.4 sockets, or one whose own
         // short address is not 0x0007: each refused.
-        assert!(ThreadTransport::open("wpan0", Applies::Send, &rloc16).is_err());
+        assert_matches!(
+            ThreadTransport::open("wpan0", Applies::Send, &rloc16),
+            Err(_)
+        );
     }
 
     #[test]
@@ -439,7 +403,7 @@ mod tests {
             ThreadTransport::open("thread://loopback", Applies::Send, &rloc16).expect("built");
         assert_eq!(leader.destination.to_string(), "[fd00::ff:fe00:0]:5683");
         let bad = ThreadTransport::open("thread://loopback/two", Applies::Send, &rloc16);
-        assert!(bad.is_err(), "not [address]:port");
+        assert_matches!(bad, Err(_), "not [address]:port");
     }
 
     /// The shapes a protocol breaks on, as the System Tests list them, up to
@@ -465,7 +429,7 @@ mod tests {
         let long = vec![7; 1000];
         assert_eq!(loopback.round(&long).expect("fragments").bytes, long);
         assert_eq!(loopback.ceiling(), Some(1_999));
-        assert!(loopback.refuses(b"anything").is_none());
+        assert_matches!(loopback.refuses(b"anything"), None);
         assert_eq!(loopback.name(), "thread");
         assert!(loopback.directions().receives() && loopback.directions().sends());
         assert!(loopback.claims().is_none());
@@ -498,8 +462,11 @@ mod tests {
         assert_eq!(datagram.destination_port, 61631);
         assert_eq!(datagram.payload, b"to seven");
         assert_eq!(ThreadTransport::rloc16_of(&datagram.destination), Some(7));
-        assert!(ThreadTransport::rloc16_of(&"2001:db8::1".parse().expect("ip")).is_none());
-        assert!(loopback.send("thread://loopback/seven", b"x").is_err());
+        assert_matches!(
+            ThreadTransport::rloc16_of(&"2001:db8::1".parse().expect("ip")),
+            None
+        );
+        assert_matches!(loopback.send("thread://loopback/seven", b"x"), Err(_));
     }
 
     #[test]
@@ -518,11 +485,7 @@ mod tests {
                     source: self.2,
                     payload: payload.to_vec(),
                 };
-                self.0
-                    .0
-                    .lock()
-                    .expect("lock")
-                    .push_back((destination, heard));
+                self.0.0.locked().push_back((destination, heard));
                 Ok(())
             }
             fn receive(&self, timeout: Duration) -> Result<Option<Heard>> {
@@ -531,8 +494,13 @@ mod tests {
                 }
                 let deadline = std::time::Instant::now() + timeout;
                 loop {
-                    if let Some((to, heard)) = self.0.0.lock().expect("lock").pop_front() {
-                        assert_eq!(to, self.2, "a frame to the next hop");
+                    let next = self.0.0.locked().pop_front();
+                    if let Some((to, heard)) = next {
+                        if to != self.2 {
+                            return Err(protocol_error(format!(
+                                "a frame to {to}, not the next hop"
+                            )));
+                        }
                         return Ok(Some(heard));
                     }
                     if std::time::Instant::now() > deadline {
@@ -568,8 +536,9 @@ mod tests {
             Arc::new(End(Arc::new(Air(Mutex::new(VecDeque::new()))), false, 1)),
             1,
         );
-        assert!(
-            sender.send("thread://air/[fd00::1]:9", b"x").is_ok(),
+        assert_matches!(
+            sender.send("thread://air/[fd00::1]:9", b"x"),
+            Ok(()),
             "off-mesh goes to the leader"
         );
     }
