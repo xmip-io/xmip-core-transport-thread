@@ -41,8 +41,12 @@ pub mod lowpan;
 #[cfg(feature = "default")]
 use std::{
     collections::VecDeque,
+    fmt,
     net::{Ipv6Addr, SocketAddrV6},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU16, Ordering},
+    },
     time::Duration,
 };
 
@@ -80,7 +84,7 @@ pub const AT_MOST_ONCE: &str = "a UDP datagram over Thread has no reply: the sen
 /// The receiving node in-process: what the sender transmits, the node puts
 /// back together, and the datagram is held until taken.
 #[cfg(feature = "default")]
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct LoopbackRadio {
     reassembly: Mutex<Reassembly>,
     arrived: Mutex<VecDeque<Datagram>>,
@@ -136,10 +140,26 @@ pub struct ThreadTransport {
     port: u16,
     destination: SocketAddrV6,
     /// The datagram tag, shared by every clone.
-    tag: Arc<Mutex<u16>>,
+    tag: Arc<AtomicU16>,
     timeout: Duration,
     /// Set on a loopback: the radio holds what the node took.
     loopback: Option<Arc<LoopbackRadio>>,
+}
+
+/// The radio shown by its name.
+#[cfg(feature = "default")]
+impl fmt::Debug for ThreadTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ThreadTransport")
+            .field("radio", &self.radio.name())
+            .field("rloc16", &self.rloc16)
+            .field("port", &self.port)
+            .field("destination", &self.destination)
+            .field("tag", &self.tag)
+            .field("timeout", &self.timeout)
+            .field("loopback", &self.loopback)
+            .finish()
+    }
 }
 
 #[cfg(feature = "default")]
@@ -153,7 +173,7 @@ impl ThreadTransport {
             rloc16,
             port: 5683,
             destination: SocketAddrV6::new(Datagram::address_of(0x0000), 5683, 0, 0),
-            tag: Arc::new(Mutex::new(0)),
+            tag: Arc::new(AtomicU16::new(0)),
             timeout: TIMEOUT,
             loopback: None,
         }
@@ -185,11 +205,9 @@ impl ThreadTransport {
             .map_err(|_| protocol_error(format!("{path:?} is not [address]:port")))
     }
 
+    /// The next datagram tag, wrapping past the last.
     fn next_tag(&self) -> u16 {
-        let mut tag = self.tag.locked();
-        let next = *tag;
-        *tag = tag.wrapping_add(1);
-        next
+        self.tag.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Send `bytes` as one datagram to `to`, in as many frames as it takes,

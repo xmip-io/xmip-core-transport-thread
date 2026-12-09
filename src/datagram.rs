@@ -56,7 +56,8 @@ impl Datagram {
             MAX_UDP_PAYLOAD,
             "one 6LoWPAN datagram carries",
         )?;
-        let udp_length = u16::try_from(UDP_HEADER + self.payload.len()).unwrap_or(u16::MAX);
+        let udp_length = u16::try_from(UDP_HEADER + self.payload.len())
+            .map_err(|_| protocol_error("a UDP length over sixteen bits"))?;
         let mut out = vec![0x60, 0, 0, 0];
         out.extend_from_slice(&udp_length.to_be_bytes());
         out.push(NEXT_HEADER_UDP);
@@ -93,11 +94,12 @@ impl Datagram {
         if udp.len() != length || length < UDP_HEADER {
             return Err(protocol_error("a length the datagram does not match"));
         }
-        if u16::from_be_bytes([udp[4], udp[5]]) != u16::try_from(length).unwrap_or(0) {
+        if udp[4..6] != ip[4..6] {
             return Err(protocol_error("a UDP length that disagrees with IPv6"));
         }
-        let source = Ipv6Addr::from(<[u8; 16]>::try_from(&ip[8..24]).unwrap_or([0; 16]));
-        let destination = Ipv6Addr::from(<[u8; 16]>::try_from(&ip[24..40]).unwrap_or([0; 16]));
+        // The header is forty bytes, split off above: its addresses are in it.
+        let address = |at: usize| Ipv6Addr::from(std::array::from_fn::<u8, 16, _>(|i| ip[at + i]));
+        let (source, destination) = (address(8), address(24));
         if checksum(&source, &destination, udp) != 0 {
             return Err(protocol_error("a checksum that does not check"));
         }
@@ -114,22 +116,35 @@ impl Datagram {
 /// The Internet checksum of `udp` under the IPv6 pseudo-header: the ones'
 /// complement of the ones' complement sum. With the checksum field filled
 /// in, a correct datagram comes to zero.
+///
+/// # Panics
+/// Where `udp` is over 4 GiB, more than the pseudo-header's length holds:
+/// a datagram here is at most [`MAX_DATAGRAM`] bytes.
 #[must_use]
 pub fn checksum(source: &Ipv6Addr, destination: &Ipv6Addr, udp: &[u8]) -> u16 {
-    let mut pseudo = Vec::with_capacity(40 + udp.len());
-    pseudo.extend_from_slice(&source.octets());
-    pseudo.extend_from_slice(&destination.octets());
-    pseudo.extend_from_slice(&u32::try_from(udp.len()).unwrap_or(u32::MAX).to_be_bytes());
-    pseudo.extend_from_slice(&[0, 0, 0, NEXT_HEADER_UDP]);
-    pseudo.extend_from_slice(udp);
-    let mut sum: u32 = pseudo
-        .chunks(2)
-        .map(|pair| u32::from(u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)])))
-        .sum();
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !u16::try_from(sum).unwrap_or(u16::MAX)
+    let length = u32::try_from(udp.len())
+        .expect("udp should be at most 4 GiB, as a 6LoWPAN datagram's 2047 bytes are")
+        .to_be_bytes();
+    let (source, destination) = (source.octets(), destination.octets());
+    let parts: [&[u8]; 5] = [
+        &source,
+        &destination,
+        &length,
+        &[0, 0, 0, NEXT_HEADER_UDP],
+        udp,
+    ];
+    // Every part but the last is whole sixteen-bit words; the last is
+    // padded with a zero where it is odd. A carry out of the top comes
+    // back in at the bottom.
+    let sum = parts
+        .iter()
+        .flat_map(|part| part.chunks(2))
+        .map(|pair| u16::from_be_bytes([pair[0], pair.get(1).copied().unwrap_or(0)]))
+        .fold(0u16, |sum, word| {
+            let (sum, carried) = sum.overflowing_add(word);
+            sum + u16::from(carried)
+        });
+    !sum
 }
 
 /// `datagram` as the 6LoWPAN payloads that carry it under `tag`: whole
@@ -138,13 +153,13 @@ pub fn checksum(source: &Ipv6Addr, destination: &Ipv6Addr, udp: &[u8]) -> u16 {
 /// # Errors
 /// A datagram over [`MAX_DATAGRAM`].
 pub fn fragments(datagram: &[u8], tag: u16) -> Result<Vec<Lowpan>> {
-    if datagram.len() > MAX_DATAGRAM {
-        return Err(protocol_error("a datagram over what eleven bits size"));
-    }
+    let size = u16::try_from(datagram.len())
+        .ok()
+        .filter(|&size| usize::from(size) <= MAX_DATAGRAM)
+        .ok_or_else(|| protocol_error("a datagram over what eleven bits size"))?;
     if datagram.len() < MAX_PAYLOAD {
         return Ok(vec![Lowpan::Ipv6(datagram.to_vec())]);
     }
-    let size = u16::try_from(datagram.len()).unwrap_or(u16::MAX);
     let (first, rest) = datagram.split_at(FRAG1_BYTES);
     let mut out = vec![Lowpan::Frag1 {
         size,
@@ -152,11 +167,13 @@ pub fn fragments(datagram: &[u8], tag: u16) -> Result<Vec<Lowpan>> {
         bytes: first.to_vec(),
     }];
     for (index, bytes) in rest.chunks(FRAGN_BYTES).enumerate() {
-        let offset = (FRAG1_BYTES + index * FRAGN_BYTES) / 8;
+        // In eight-byte units: 2047 bytes are at most 255 of them.
+        let offset = u8::try_from((FRAG1_BYTES + index * FRAGN_BYTES) / 8)
+            .map_err(|_| protocol_error("a fragment offset over eight bits"))?;
         out.push(Lowpan::FragN {
             size,
             tag,
-            offset: u8::try_from(offset).unwrap_or(u8::MAX),
+            offset,
             bytes: bytes.to_vec(),
         });
     }
@@ -261,9 +278,7 @@ mod tests {
 
     #[test]
     fn a_long_datagram_is_fragments_that_come_back_together() {
-        let payload: Vec<u8> = (0..600u32)
-            .map(|n| u8::try_from(n % 256).unwrap_or(0))
-            .collect();
+        let payload = transport::payload::patterned(600);
         let bytes = datagram(&payload).encode().expect("encode");
         let fragments = fragments(&bytes, 0x0042).expect("fragments");
         assert_eq!(fragments.len(), 7, "648 bytes: 104 and six of up to 104");
