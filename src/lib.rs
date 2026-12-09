@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 // It reads bytes a Party sent: 6LoWPAN headers and IPv6 datagrams.
-#![warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 //! Streams that arrive over Thread. One UDP datagram is one Stream: whole
 //! in one 802.15.4 frame where it fits, else in 6LoWPAN fragments put back
